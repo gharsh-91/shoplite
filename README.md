@@ -1,376 +1,291 @@
-# ShopLite — a simple 3-tier app for teaching EC2 deployment
+# ShopLite on AWS: 3-Tier Deployment, Manual and Containerized
 
-A small product-inventory app built to demonstrate a classic **3-tier
-architecture**, with each tier on its **own EC2 instance**:
+A small 3-tier web application (React frontend, Node.js API, MariaDB database) deployed on AWS twice:
 
-| Tier | What | Tech | Port | Runs as |
-|------|------|------|------|---------|
-| 1. Frontend (presentation) | Web UI | React (Vite), built to static files | 80 | **Nginx** (`nginx` service) |
-| 2. Backend (application) | REST API | Node.js + Express + mysql2 | 5000 | systemd service `shoplite-backend` |
-| 3. Database (data) | Stores products | MySQL 8 | 3306 | `mysql` service (installed by apt) |
+1. **Manually** on three EC2 instances inside a custom VPC, to understand each tier, its network rules and its failure modes.
+2. **With Docker Compose** on a single EC2 instance, so the whole stack starts with one command and runs the same on a laptop and on AWS.
 
-![ShopLite screenshot](docs/screenshot.png)
+**Demo video:** [ADD YOUR VIDEO LINK HERE]
 
-The UI is a small inventory dashboard: summary stats, search and stock filter,
-a product table with stock badges, add/edit in a pop-up form, and delete with
-confirmation. If a tier breaks, the page shows a red error banner with the reason
-(for example `Database error: ECONNREFUSED` or `HTTP 502 Bad Gateway`). Check each tier
-directly with `curl http://FRONTEND_PUBLIC_IP/api/health`.
+![ShopLite running on EC2](docs/screenshots/app-running.png)
+
+> **Credit:** the ShopLite application code comes from [awsdevop183/shoplite](https://github.com/awsdevop183/shoplite), a teaching project for EC2 deployment. This repository is my fork. My work is the cloud side: network design, security groups, server setup, containerization (Dockerfiles and Compose), and this documentation. The original README is kept in `docs/ORIGINAL-README.md`.
 
 ---
 
-## How the traffic flows
+## Contents
 
-```
-   Your browser (on the internet)
-          │
-          │ (1) http://FRONTEND_PUBLIC_IP/            → the React app
-          │ (2) http://FRONTEND_PUBLIC_IP/api/...     → API calls
-          ▼
-┌──────────────────┐ (3) /api/... over  ┌──────────────┐ (4) SQL over  ┌──────────────┐
-│  FRONTEND EC2    │     PRIVATE IP     │  BACKEND EC2 │  PRIVATE IP   │ DATABASE EC2 │
-│  Nginx :80       │ ─────────────────► │  Node :5000  │ ────────────► │ MySQL :3306  │
-│  public IP       │                    │              │               │              │
-└──────────────────┘                    └──────────────┘               └──────────────┘
-```
-
-1. The browser downloads the built React app (HTML/JS/CSS) from **Nginx** on the
-   frontend server.
-2. The React code calls **`/api/...` on the same server** it was loaded from.
-3. Nginx **reverse-proxies** every `/api/` request to the backend's **private IP**
-   (`location /api/` in `frontend/nginx/shoplite.conf`).
-4. The backend connects to MySQL using the database's **private IP**.
-
-**Why a proxy?** The React code runs in the viewer's **browser**, outside AWS. A
-browser can't reach private IPs like `172.31.x.x`. So `curl http://172.31.x.x:5000`
-works *on an EC2*, but the same URL fails from the UI. With the proxy, only Nginx
-talks to the backend, over the VPC's private network.
-
-> The backend can **still** be opened directly at `http://BACKEND_PUBLIC_IP:5000/api/products`
-> if you allow port 5000 from the internet. That's handy for demoing the API with
-> a browser, curl or Postman, but the UI doesn't need it.
-
-### Where each address is configured (worth explaining on camera)
-
-- **Backend:** `DB_HOST` lives in `backend/.env`, read **every time the app starts**
-  (`server.js` loads it with `dotenv`). Change it, then `systemctl restart shoplite-backend`.
-- **Frontend (React):** contains **no addresses at all**. It always calls `/api` on
-  the server it was loaded from, so the same build works on any server.
-- **Nginx:** the backend's private IP lives only in the Nginx config. If it changes,
-  edit the config and `sudo systemctl reload nginx`. No rebuild.
+- [ShopLite on AWS: 3-Tier Deployment, Manual and Containerized](#shoplite-on-aws-3-tier-deployment-manual-and-containerized)
+  - [Contents](#contents)
+  - [Architecture](#architecture)
+    - [Manual deployment (three servers)](#manual-deployment-three-servers)
+    - [Docker deployment (one server)](#docker-deployment-one-server)
+  - [Part 1: Manual deployment on three EC2 instances](#part-1-manual-deployment-on-three-ec2-instances)
+    - [Network and security groups](#network-and-security-groups)
+    - [Build order: database, then backend, then frontend](#build-order-database-then-backend-then-frontend)
+  - [Part 2: Docker and Docker Compose](#part-2-docker-and-docker-compose)
+    - [What was added](#what-was-added)
+  - [Deploy the Docker version on EC2](#deploy-the-docker-version-on-ec2)
+  - [Security design](#security-design)
+  - [Problems I ran into and how I fixed them](#problems-i-ran-into-and-how-i-fixed-them)
+  - [What I would change for production](#what-i-would-change-for-production)
+  - [Cost notes](#cost-notes)
+  - [License and credit](#license-and-credit)
 
 ---
 
-## Folder layout
+## Architecture
+
+The same three tiers in both deployments:
+
+| Tier | Software | Port | Who may connect |
+|---|---|---|---|
+| Frontend | Nginx serving the built React app, and proxying `/api` | 80 | The internet |
+| Backend | Node.js / Express API | 5000 | Only the frontend |
+| Database | MariaDB (MySQL-compatible) | 3306 | Only the backend |
+
+The browser talks only to the frontend. Nginx forwards every `/api/...` request over the private network to the backend, and the backend queries the database. The backend and the database are never exposed directly.
+
+### Manual deployment (three servers)
 
 ```
-shoplite/
-├── database/
-│   ├── schema.sql                  # creates DB `shoplite`, table `products`, sample rows
-│   └── create-user.sql             # creates app user `shopuser` for remote access
-├── backend/
-│   ├── server.js                   # Express API
-│   ├── package.json
-│   ├── .env.example                # DB_HOST, DB_USER, DB_PASSWORD...
-│   └── shoplite-backend.service    # systemd unit
-└── frontend/                       # React app (Vite)
-    ├── index.html
-    ├── public/404.html             # "Page not found" page Nginx shows for unknown URLs
-    ├── src/
-    │   ├── main.jsx                # React entry point
-    │   ├── App.jsx                 # dashboard: stats, search, table, add/edit/delete dialogs
-    │   ├── api.js                  # fetch() calls to the backend
-    │   └── style.css
-    ├── package.json
-    ├── vite.config.js
-    └── nginx/shoplite.conf         # Nginx site config, /api reverse proxy, 404 page
+                 Internet
+                    |  HTTP 80
+        +-----------v-----------+   VPC 10.0.0.0/16 (ap-south-1)
+        |  shoplite-frontend    |   sg-frontend: 80 from anywhere, 22 from my IP
+        |  Nginx + React files  |
+        +-----------+-----------+
+                    |  5000 (private IP)
+        +-----------v-----------+   sg-backend: 5000 from sg-frontend only
+        |  shoplite-backend     |
+        |  Node.js (systemd)    |
+        +-----------+-----------+
+                    |  3306 (private IP)
+        +-----------v-----------+   sg-db: 3306 from sg-backend only
+        |  shoplite-db          |
+        |  MariaDB              |
+        +-----------------------+
 ```
 
-### API endpoints
+### Docker deployment (one server)
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/health` | Backend hostname and DB host/status/version (the UI doesn't display the hostname or IPs) |
-| GET | `/api/products` | List products |
-| POST | `/api/products` | Add product: `{"name":"Mouse","price":19.99,"stock":10}` |
-| PUT | `/api/products/:id` | Update a product. Send all fields: `{"name":"Mouse","price":17.99,"stock":8}` |
-| DELETE | `/api/products/:id` | Delete a product |
-
-Try them with `curl` (replace the IP):
-
-```bash
-API=http://BACKEND_PUBLIC_IP:5000
-curl $API/api/health
-curl $API/api/products
-curl -X POST   $API/api/products   -H 'Content-Type: application/json' -d '{"name":"Webcam","price":39.5,"stock":5}'
-curl -X PUT    $API/api/products/1 -H 'Content-Type: application/json' -d '{"name":"Wireless Mouse","price":17.99,"stock":45}'
-curl -X DELETE $API/api/products/1
 ```
+                 Internet
+                    |  HTTP 80
+        +-----------v-----------------------------------------------+
+        |  EC2 instance (public subnet) running Docker              |
+        |                                                           |
+        |  [frontend: Nginx] --> [backend: Node] --> [db: MariaDB]  |
+        |        Docker network (only port 80 is published)         |
+        |                                      volume: db_data      |
+        +-----------------------------------------------------------+
+```
+
+![VPC resource map](docs/screenshots/vpc-resource-map.png)
 
 ---
 
-## Step 0: Launch 3 EC2 instances
+## Part 1: Manual deployment on three EC2 instances
 
-Use **Ubuntu Server 24.04 LTS**, `t2.micro`/`t3.micro`, all in the **same VPC**
-(the default VPC is fine). Name them `shoplite-frontend`, `shoplite-backend`,
-`shoplite-db`.
+**Environment:** AWS region ap-south-1 (Mumbai), custom VPC `10.0.0.0/16`, Amazon Linux 2023, `t3.micro` instances, one key pair.
 
-### Security groups
+### Network and security groups
 
-Create one security group per tier. The DB rule that references the **backend's
-security group** (not an IP) is a good concept to teach.
+Security groups reference each other instead of IP ranges, so each tier trusts only the tier in front of it.
 
-| Security group | Inbound rule | Source |
-|----------------|--------------|--------|
-| `sg-frontend` | SSH 22 | My IP |
-|  | HTTP **80** | `0.0.0.0/0` |
-| `sg-backend` | SSH 22 | My IP |
-|  | Custom TCP **5000** | **`sg-frontend`** (Nginx proxies `/api` to it) |
-|  | Custom TCP **5000** *(optional)* | `0.0.0.0/0`, only to demo the API from your laptop |
-| `sg-db` | SSH 22 | My IP |
-|  | MySQL/Aurora **3306** | **`sg-backend`** (only the backend can reach the DB) |
+| Security group | Inbound rules |
+|---|---|
+| `sg-frontend` | HTTP 80 from `0.0.0.0/0`; SSH 22 from my IP |
+| `sg-backend` | TCP 5000 from `sg-frontend`; SSH 22 from my IP |
+| `sg-db` | TCP 3306 from `sg-backend`; SSH 22 from my IP |
 
-Write down these IPs; you'll need them below:
+All three instances were placed in a public subnet with public IPs so I could install packages and SSH in. Access between tiers is still restricted by the security groups above. (A production setup would put the backend and database in private subnets, see below.)
 
-- `DB_PRIVATE_IP`: private IPv4 of `shoplite-db`
-- `BACKEND_PRIVATE_IP`: private IPv4 of `shoplite-backend` (used in the Nginx config)
-- `BACKEND_PUBLIC_IP`: public IPv4 of `shoplite-backend` (only for SSH and API demos)
-- `FRONTEND_PUBLIC_IP`: public IPv4 of `shoplite-frontend`
+![Security group rules](docs/screenshots/security-groups.png)
 
-> Public IPs change when you **stop/start** an instance; private IPs don't. The
-> app only uses private IPs between servers, so a restart doesn't break it.
+### Build order: database, then backend, then frontend
 
-Get the code onto each server with `git clone` (below) or `scp`.
+Each tier needs the one behind it to exist and be reachable, so I built and tested them in that order.
 
----
-
-## Step 1: Database server (`shoplite-db`)
+**1. Database server**
 
 ```bash
-ssh -i key.pem ubuntu@DB_PUBLIC_IP
-
-sudo apt update
-sudo apt install -y mysql-server git
-sudo systemctl enable --now mysql
-sudo systemctl status mysql
-
-git clone https://github.com/awsdevop183/shoplite.git
-cd shoplite/database
-
-# Create database, table and sample data
-sudo mysql < schema.sql
-
-# Create the app user. EDIT THE PASSWORD in create-user.sql first!
-nano create-user.sql
-sudo mysql < create-user.sql
+sudo dnf install -y mariadb105-server git
+sudo systemctl enable --now mariadb
+sudo mysql < database/schema.sql          # creates the shoplite database and sample data
+sudo mysql < database/create-user.sql     # creates the application user
+sudo ss -tlnp | grep 3306                 # confirm it listens on the network
 ```
 
-**Allow remote connections.** By default MySQL only listens on `127.0.0.1`:
+**2. Backend server**
 
 ```bash
-sudo sed -i 's/^bind-address.*/bind-address = 0.0.0.0/' /etc/mysql/mysql.conf.d/mysqld.cnf
-sudo systemctl restart mysql
-
-sudo ss -tlnp | grep 3306      # should now show 0.0.0.0:3306
-```
-
-Verify:
-
-```bash
-sudo mysql -e "SELECT * FROM shoplite.products;"
-sudo mysql -e "SELECT user, host FROM mysql.user WHERE user='shopuser';"
-```
-
----
-
-## Step 2: Backend server (`shoplite-backend`)
-
-```bash
-ssh -i key.pem ubuntu@BACKEND_PUBLIC_IP
-
-sudo apt update
-sudo apt install -y nodejs npm git mysql-client
-node -v
-
-# Optional but good to demo: can this server reach the DB? (uses the DB PRIVATE IP)
-mysql -h DB_PRIVATE_IP -u shopuser -p -e "SELECT COUNT(*) FROM shoplite.products;"
-
-git clone https://github.com/awsdevop183/shoplite.git
+sudo dnf install -y git nodejs npm mariadb105
+mysql -h <db-private-ip> -u shopuser -p -e "SELECT COUNT(*) FROM shoplite.products;"   # connectivity test first
 sudo cp -r shoplite/backend /opt/shoplite-backend
-sudo chown -R ubuntu:ubuntu /opt/shoplite-backend
-cd /opt/shoplite-backend
-
-npm install
-
-cp .env.example .env
-nano .env          # set DB_HOST=DB_PRIVATE_IP and DB_PASSWORD
+cd /opt/shoplite-backend && npm install
+cp .env.example .env                      # DB_HOST = database private IP, DB_USER, DB_PASSWORD
+curl localhost:5000/api/health            # backend up, database up
 ```
 
-**Run it manually first** (useful for showing what a service *replaces*):
+The API then runs as a `systemd` service (`shoplite-backend.service`), so it starts at boot and restarts after a crash.
+
+**3. Frontend server**
 
 ```bash
-node server.js     # reads .env from this folder (via the dotenv package)
-# in another terminal:  curl localhost:5000/api/health
-# Ctrl+C to stop
+sudo dnf install -y git nodejs npm nginx
+curl http://<backend-private-ip>:5000/api/health    # test the tier-to-tier connection first
+cd shoplite/frontend && npm install && npm run build
+sudo cp -r dist/* /var/www/shoplite/
+sudo cp nginx/shoplite.conf /etc/nginx/conf.d/    # proxy_pass points to the backend private IP
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
-**Now make it a Linux service:**
-
-```bash
-sudo cp shoplite-backend.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now shoplite-backend
-sudo systemctl status shoplite-backend
-journalctl -u shoplite-backend -f          # live logs (Ctrl+C to exit)
-```
-
-**Test from the internet** (your laptop's browser or terminal). This needs the optional
-`0.0.0.0/0` rule on port 5000 in `sg-backend`:
-
-```
-http://BACKEND_PUBLIC_IP:5000/api/health
-http://BACKEND_PUBLIC_IP:5000/api/products
-```
+The default Nginx server block had to be commented out so it would not compete with ShopLite on port 80.
 
 ---
 
-## Step 3: Frontend server (`shoplite-frontend`)
+## Part 2: Docker and Docker Compose
 
-```bash
-ssh -i key.pem ubuntu@FRONTEND_PUBLIC_IP
+After the manual deployment worked, I containerized the stack. The goal: no hand-installing Node, Nginx or MariaDB on servers, and one command to start everything.
 
-sudo apt update
-sudo apt install -y nodejs npm git nginx
-sudo systemctl enable --now nginx     # visit http://FRONTEND_PUBLIC_IP: Nginx welcome page
+### What was added
 
-git clone https://github.com/awsdevop183/shoplite.git
-cd shoplite/frontend
 ```
+.
+├── docker-compose.yml        # runs db, backend and frontend together
+├── .env.example              # template for passwords (real .env is never committed)
+├── backend/
+│   ├── Dockerfile            # Node image, runs server.js as a non-root user
+│   └── .dockerignore
+├── frontend/
+│   ├── Dockerfile            # multi-stage: build with Node, serve with Nginx
+│   └── .dockerignore
+└── docker/                   # database initialization files
+```  |__ db-user.sh
 
-**1. Build the React app:**
+
+### How it works
+
+- **Backend image:** a small Node image. Dependencies are installed before the code is copied, so rebuilds reuse Docker's cache. It runs as the unprivileged `node` user.
+- **Frontend image (two stages):** stage 1 uses Node to run `npm run build`. Stage 2 starts from a clean Nginx image and copies in only the built files and the Nginx config. The final image contains no Node and no source code. The backend address in the Nginx config is replaced by the service name `backend`, so no IP addresses are needed.
+- **Database:** the official MariaDB image, not a custom one. Files in `/docker-entrypoint-initdb.d/` create the schema and the application user the first time the database starts with an empty volume. Data is kept in the named volume `db_data`.
+- **Compose:** only the frontend publishes a port (80). The backend and database are reachable only on Docker's private network, which mirrors the security-group design from Part 1.
+- **Health checks and startup order:** the database waits until it accepts connections, the backend starts after the database is healthy, and the frontend starts after the backend reports healthy at `/api/health`.
+- **Restart policy:** `restart: unless-stopped`, so containers come back after a reboot, similar to the `systemd` service in Part 1.
+
+![docker compose ps output](docs/screenshots/docker-compose-ps.png)
+
+---
+
+## Run it locally
+
+Requires Docker with Compose.
 
 ```bash
-npm install
-npm run build              # creates dist/ with index.html + assets/*.js, *.css
-ls dist dist/assets
-```
-
-**2. Copy the build to Nginx's web folder:**
-
-```bash
-sudo mkdir -p /var/www/shoplite
-sudo cp -r dist/* /var/www/shoplite/
-```
-
-**3. Configure Nginx to serve it and proxy `/api` to the backend:**
-
-```bash
-# Put the backend's PRIVATE IP into the config (e.g. 172.31.11.109)
-sed -i 's/BACKEND_PRIVATE_IP/172.31.11.109/' nginx/shoplite.conf
-grep proxy_pass nginx/shoplite.conf           # check: proxy_pass http://172.31.11.109:5000;
-
-sudo cp nginx/shoplite.conf /etc/nginx/sites-available/shoplite
-sudo ln -s /etc/nginx/sites-available/shoplite /etc/nginx/sites-enabled/
-sudo rm /etc/nginx/sites-enabled/default      # remove the welcome page site
-
-sudo nginx -t                                 # always test the config first
-sudo systemctl reload nginx
-
-# Test the proxy from the frontend server itself
+git clone https://github.com/gharsh-91/shoplite.git
+cd shoplite
+cp .env.example .env        # then edit .env and set real passwords (letters and digits only)
+docker compose up --build -d
+docker compose ps           # db and backend should show "healthy"
 curl http://localhost/api/health
 ```
 
-Nginx is already a systemd service (installed and enabled by apt), so the
-frontend needs no service file of its own. It starts on boot automatically.
-
-**Redeploying after a code change:**
+Open <http://localhost>. Useful commands:
 
 ```bash
-cd ~/shoplite && git pull
-cd frontend && npm run build
-sudo rm -rf /var/www/shoplite/* && sudo cp -r dist/* /var/www/shoplite/
+docker compose logs -f backend     # live logs for one service
+docker compose down                # stop and remove containers (data is kept)
+docker compose down -v             # also delete the database volume (full reset)
 ```
 
-No Nginx restart is needed for new files. Just refresh the browser.
-
-Open the app: **`http://FRONTEND_PUBLIC_IP`**
-
-Products should load, and `http://FRONTEND_PUBLIC_IP/api/health` should show
-`"status":"up"` for both backend and database. Add, edit and delete a product, then
-show the rows in MySQL on the DB server:
-
-```bash
-sudo mysql -e "SELECT * FROM shoplite.products;"
-```
+> The database initialization files run **only when the data volume is empty**. If you change the passwords or the schema after the first start, run `docker compose down -v` and start again.
 
 ---
 
-## Demo ideas for the video
+## Deploy the Docker version on EC2
 
-| Show this | Do this | What viewers see |
-|-----------|---------|------------------|
-| Services auto-restart | `sudo kill -9 $(pgrep -f "node server.js")` on backend | Comes back in ~5s (`Restart=always`) |
-| Services survive reboot | `sudo reboot` the backend | App works again after boot (`enable`) |
-| Frontend down | `sudo systemctl stop nginx` | Page doesn't load at all (connection refused) |
-| Backend down | `sudo systemctl stop shoplite-backend` | Error banner: `HTTP 502 Bad Gateway` |
-| DB down | `sudo systemctl stop mysql` on DB server | Error banner: `Database error: ECONNREFUSED` |
-| Security groups matter | Remove the 3306 rule from `sg-db` | Error banner: `Database error: ETIMEDOUT` (after ~5s) |
-| Security groups matter | Remove the 5000-from-`sg-frontend` rule in `sg-backend` | Nginx can't reach the backend: error banner `HTTP 504 Gateway Time-out` |
-| Reverse proxy | Browser DevTools → Network while using the app | All calls go to `FRONTEND_PUBLIC_IP/api/...`, never to port 5000 |
-| Private IPs vs browser | From your laptop: `curl http://BACKEND_PRIVATE_IP:5000/api/health` | Fails, while the same command on the frontend EC2 works. Only servers in the VPC can reach private IPs |
-| DB is private | From your laptop: `mysql -h DB_PUBLIC_IP ...` | Times out, since only `sg-backend` is allowed |
-| Logs | `journalctl -u shoplite-backend -f` while clicking | Every API request is logged |
-| Nginx logs | `sudo tail -f /var/log/nginx/shoplite.access.log` | Every page, asset and `/api` request |
-| 404 from Nginx | Open `http://FRONTEND_PUBLIC_IP/does-not-exist`, or `curl -i` it | "Page not found" page with status **404** (see DevTools → Network, and the access log) |
-| 404 from the backend | `curl -i http://FRONTEND_PUBLIC_IP/api/nope` | JSON `{"error":"Not found: GET /api/nope"}` with status **404**, passed through Nginx |
-| 404 for a missing product | Open Edit on a product, delete it with `curl -X DELETE .../api/products/ID`, then Save | Form shows "Product not found. It may have been deleted." and the list refreshes |
+1. Launch an Amazon Linux 2023 `t3.micro` in the public subnet of the VPC, with a security group allowing HTTP 80 from anywhere and SSH 22 from my IP.
+2. Install Docker, the Compose plugin and the buildx plugin (Compose needs buildx 0.17 or newer to build images):
 
----
+   ```bash
+   sudo dnf install -y docker git
+   sudo systemctl enable --now docker
+   sudo mkdir -p /usr/local/lib/docker/cli-plugins
+   sudo curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+   sudo curl -SL https://github.com/docker/buildx/releases/download/v0.19.3/buildx-v0.19.3.linux-amd64 -o /usr/local/lib/docker/cli-plugins/docker-buildx
+   sudo chmod +x /usr/local/lib/docker/cli-plugins/*
+   ```
 
-## Troubleshooting
+3. Add swap so the React build does not run out of memory on a 1 GB instance:
 
-| Symptom | Check |
-|---------|-------|
-| Page doesn't load at all | `systemctl status nginx`; port 80 open in `sg-frontend`? Using `http://`, not `https://`? |
-| Nginx welcome page shows | `default` site still enabled. Remove `/etc/nginx/sites-enabled/default`, then reload |
-| `403 Forbidden` or blank page | `dist/` not copied: `ls /var/www/shoplite` should show `index.html` and `assets/` |
-| Banner says `HTTP 502` | Nginx reached the backend's IP but nothing listens on 5000: `systemctl status shoplite-backend` |
-| Banner says `HTTP 504`, or a long wait | Nginx can't reach the backend: `sg-backend` allows 5000 from `sg-frontend`? Right private IP in `proxy_pass`? Test with `curl http://BACKEND_PRIVATE_IP:5000/api/health` **on the frontend EC2** |
-| Page still looks like an older version | An old build is still deployed. Rebuild (`npm run build`) and re-copy `dist/` to `/var/www/shoplite`, then hard-refresh (Ctrl+Shift+R) |
-| Banner says `HTTP 404`, and `curl -i localhost/api/health` says `Cannot GET /health` | `proxy_pass` has a trailing slash or path. It must be exactly `proxy_pass http://BACKEND_PRIVATE_IP:5000;` with nothing after the port |
-| `nginx -t`: host not found in upstream | You didn't replace `BACKEND_PRIVATE_IP` in the config |
-| Banner says `Database error: ETIMEDOUT` | `sg-db` allows 3306 from `sg-backend`? `DB_HOST` is the DB's **private** IP? |
-| Banner says `Database error: ECONNREFUSED` | MySQL running? `bind-address = 0.0.0.0` set and MySQL restarted? |
-| Database errors and backend log says `Database: localhost:3306` | The backend didn't get `DB_HOST`. Is `.env` in `/opt/shoplite-backend/` (next to `server.js`)? Line must be exactly `DB_HOST=172.31.x.x` (no spaces, quotes or `export`). Pulled the latest code and ran `npm install`? Then `sudo systemctl restart shoplite-backend` and check `journalctl -u shoplite-backend -n 5` for the `Database:` line |
-| `ER_ACCESS_DENIED_ERROR` | `DB_USER`/`DB_PASSWORD` in backend `.env` match `create-user.sql`? |
-| `ER_BAD_DB_ERROR` | `schema.sql` wasn't run on the DB server |
-| Backend service won't start | `journalctl -u shoplite-backend -n 50`. Wrong `WorkingDirectory`? `npm install` skipped? |
-| `nginx -t` fails | Read the line number it prints. Usually a missing `;` or `}` |
-| `status=217/USER` | The unit runs as `User=ubuntu`. On Amazon Linux change it to `ec2-user` |
+   ```bash
+   sudo dd if=/dev/zero of=/swapfile bs=128M count=16
+   sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+   ```
 
-### Using Amazon Linux 2023 instead of Ubuntu
+4. Clone, configure and start:
 
-- Login user is `ec2-user`, so change `User=` in the backend `.service` file and the `chown` commands.
-- `sudo dnf install -y nodejs npm git` for frontend and backend, plus `nginx` on the frontend.
-- Nginx has no `sites-available` there: copy the config to `/etc/nginx/conf.d/shoplite.conf`
-  and remove the default `server { ... }` block from `/etc/nginx/nginx.conf`.
-- MySQL: `sudo dnf install -y mariadb105-server && sudo systemctl enable --now mariadb`.
-  MariaDB works with this app unchanged. Its config file is `/etc/my.cnf.d/mariadb-server.cnf`.
+   ```bash
+   git clone https://github.com/gharsh-91/shoplite.git && cd shoplite
+   cp .env.example .env && nano .env
+   docker compose up --build -d
+   curl localhost/api/health
+   ```
+
+5. Open `http://<instance-public-ip>`.
+
+![Running on EC2](docs/screenshots/ec2-instance.png)
 
 ---
 
-## Run everything on one machine (for local testing)
+## Security design
 
-```bash
-# DB: have MySQL running locally, then
-sudo mysql < database/schema.sql && sudo mysql < database/create-user.sql
+- **One public entry point.** Only port 80 on the frontend is open to the internet. The backend and database are reachable only from the tier directly in front of them.
+- **Security-group chaining.** Rules use security-group IDs as the source, so they keep working if IP addresses change.
+- **SSH restricted** to a single IP address, with key-based login only.
+- **Least privilege in the database.** The application connects as a dedicated user limited to the `shoplite` database, not as `root`.
+- **No secrets in Git.** `.env` is ignored by Git. `.env.example` contains placeholders only. Private keys (`.pem`) are never stored in the repo.
+- **Private networking between tiers.** Servers talk over private IPs (manual setup) or the Docker network (container setup).
 
-# Backend
-cd backend && npm install
-DB_HOST=127.0.0.1 DB_PASSWORD='ChangeMe123!' node server.js
+---
 
-# Frontend (new terminal): Vite dev server with hot reload
-cd frontend && npm install
-npm run dev                # proxies /api to localhost:5000 (see vite.config.js)
-# open http://localhost:5173
-```
+## Problems I ran into and how I fixed them
+
+| Problem | Cause | Fix |
+
+| SSH to a new instance timed out | The instance was launched in a private subnet (no route to the internet gateway) and had no public IP | Relaunched in the public subnet with auto-assign public IP enabled |
+| `UNPROTECTED PRIVATE KEY FILE` on Windows | The `.pem` file was readable by other users | Removed inherited permissions with `icacls` and granted read access to my user only |
+| `git: command not found` | Amazon Linux does not include Git by default | `sudo dnf install -y git` |
+| Backend returned `ER_ACCESS_DENIED_ERROR` | The database user was missing, so first-start initialization had failed | Fixed the init file and reset the volume with `docker compose down -v` |
+| Database container failed with a SQL syntax error near `EXISTS` | I had written `CREATE USER IF EXISTS` instead of `IF NOT EXISTS` | Corrected the statement and reset the volume |
+| Frontend showed the Nginx welcome page | The default Nginx site was still active on port 80 | Disabled the default server block / replaced `default.conf` |
+| `compose build requires buildx 0.17.0 or later` | The Amazon Linux Docker package had no recent buildx plugin | Installed the buildx plugin manually into the Docker CLI plugins folder |
+| Docker files ended up inside a nested `shoplite-main` folder on GitHub | I copied from a ZIP download, which has no Git history | Cloned the fork properly, moved the files to the repo root and pushed again |
+| React build risked running out of memory on `t3.micro` | 1 GB RAM is tight for a Vite build | Added a 2 GB swap file |
+
+---
+
+## What I would change for production
+
+This is a learning and portfolio deployment. For real traffic, I would:
+
+- Put the backend and database in **private subnets** and add a **NAT gateway** for outbound access.
+- Add an **Application Load Balancer** and an **Auto Scaling group** across two Availability Zones.
+- Move the database to **Amazon RDS** (Multi-AZ, automated backups) instead of a container or an EC2 server.
+- Add **HTTPS** with a domain in Route 53 and a certificate.
+- Define the infrastructure with **Terraform** so the environment is reproducible and reviewable.
+- Add a **CI/CD pipeline** (GitHub Actions) that builds images, pushes them to **Amazon ECR** and deploys automatically.
+- Add monitoring and alerts with **CloudWatch**, and store secrets in **Secrets Manager** or **Parameter Store**.
+
+---
+
+## Cost notes
+
+Three `t3.micro` instances, or an idle RDS database, can add up quickly. When not demoing, I stop the instances (stopping keeps the setup). Elastic IPs that are not attached to a running instance, NAT gateways and leftover volumes keep billing, so I check for them after cleaning up.
+
+---
+
+## License and credit
+
+Application code: [awsdevop183/shoplite](https://github.com/awsdevop183/shoplite). Deployment work, Docker configuration and documentation in this fork: [gharsh-91](https://github.com/gharsh-91).
